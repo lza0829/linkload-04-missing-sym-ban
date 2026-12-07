@@ -12,6 +12,11 @@ class 目标体(BaseModel):
     件名: str = Field(default="boot.o")
 
 
+class 补定体(BaseModel):
+    符号: str | None = Field(default=None, description="要补定的入口符号；缺省取入口前缀命中者")
+    址值: str | None = Field(default=None, description="入口址；缺省由下一址分配")
+
+
 @api.get("/链况览")
 def 链况览():
     return service.链况览()
@@ -65,3 +70,35 @@ def 抽装载谱():
 @api.post("/打半截链票")
 def 打半截链票():
     return service.打半截链票()
+
+
+# ---------------------------------------------------------------- 04 缺符拒落像
+
+@api.get("/缺符同屏")
+def 缺符同屏():
+    """链核位列：像号 / 缺符证有无 / 入口符定 / 像态 同屏。"""
+    return service.缺符同屏览()
+
+
+@api.get("/缺符证")
+def 读缺符证(像号: str | None = None):
+    """翻缺符证（证号、像号、缺符名）；可按像号过滤。"""
+    return service.读缺符证(像号)
+
+
+@api.post("/缺符链导出")
+def 导出缺符链():
+    """导出缺符证号链（原子写 缺符链.json）。"""
+    return service.导出缺符链()
+
+
+@api.post("/入口补定")
+def 入口补定(body: 补定体):
+    """补定入口符号（补定复测转绿）。"""
+    return service.补定入口符(body.符号, body.址值)
+
+
+@api.post("/缺符证清残")
+def 缺符证清残():
+    """半写拉起后的清残回空。"""
+    return service.清缺符残()

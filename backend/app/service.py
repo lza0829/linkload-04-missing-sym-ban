@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 
-from app.db import connect, rows
+from app.db import connect, rows, data_dir
+from app.modules.缺符拒落像 import entry_miss_gate as 缺闸
 
 
 def _next(con, prefix: str) -> str:
@@ -64,13 +65,17 @@ def 链核位() -> dict:
 
 def 链面清匣() -> dict:
     con = connect()
-    for t in ("目标匣", "符号簿", "重定位笺", "映像本", "段映轨", "装载谱"):
+    缺闸.ensure_schema(con)  # 确保缺符证表在场，清匣才能连证账一起归空
+    for t in ("目标匣", "符号簿", "重定位笺", "映像本", "段映轨", "装载谱", 缺闸.证表):
         con.execute(f"DELETE FROM {t}")
     con.execute("UPDATE 元 SET 值='0' WHERE 键='半截脏'")
     con.execute("UPDATE 元 SET 值='0' WHERE 键='序号'")
     con.execute("UPDATE 元 SET 值='4096' WHERE 键='下一址'")
     con.execute(
         "INSERT INTO 元(键,值) VALUES('待并符','{}') ON CONFLICT(键) DO UPDATE SET 值='{}'"
+    )
+    con.execute(
+        "INSERT INTO 元(键,值) VALUES('缺符证序','0') ON CONFLICT(键) DO UPDATE SET 值='0'"
     )
     con.commit()
     con.close()
@@ -156,35 +161,54 @@ def 写重定位() -> dict:
 
 
 def 落盘映像() -> dict:
+    """落盘唯一入口：先过 entry_miss_gate 的【符号簿入口定态】权威闸。
+
+    入口未定/前缀缺失 → 同事务写缺符证并拒落（错码钉死），失败闭；
+    入口定齐 → 映像本待票翻落，再写段映轨/装载谱。
+    """
     con = connect()
-    if con.execute("SELECT 值 FROM 元 WHERE 键='半截脏'").fetchone()["值"] == "1":
+    try:
+        if con.execute("SELECT 值 FROM 元 WHERE 键='半截脏'").fetchone()["值"] == "1":
+            return {"ok": False, "错码": "半截脏"}
+        n_sym = con.execute("SELECT COUNT(*) c FROM 符号簿 WHERE 态='定'").fetchone()["c"]
+        n_rel = con.execute("SELECT COUNT(*) c FROM 重定位笺 WHERE 态='写'").fetchone()["c"]
+        if n_sym < 1 or n_rel < 1:
+            return {"ok": False, "错码": "未齐链"}
+        像号 = _next(con, "像")
+        字节长 = 256 + n_sym * 32 + n_rel * 8
+        裁 = 缺闸.裁决落像(con, 像号=像号, 字节长=字节长)
+        if not 裁["ok"]:
+            # 缺符证与拒落同窗口；顺手原子导出证链旁件，随后一起提交。
+            缺闸.导出缺符链(con, data_dir() / "缺符链")
+            con.commit()
+            证 = 裁.get("缺符证") or {}
+            return {
+                "ok": False,
+                "错码": 裁["错码"],
+                "像号": 像号,
+                "缺符证号": 证.get("证号"),
+                "缺符名": 证.get("缺符名"),
+                "入口前缀": (裁.get("入口") or {}).get("前缀"),
+                "缺符证": 证,
+            }
+        entry = 裁["入口址"]
+        轨号 = _next(con, "轨")
+        con.execute(
+            "INSERT INTO 段映轨(轨号,像号,段名,起址,结果文) VALUES(?,?,?,?,?)",
+            (轨号, 像号, ".text", entry, "成"),
+        )
+        谱号 = _next(con, "谱")
+        con.execute(
+            "INSERT INTO 装载谱(谱号,像号,符数,重定条数) VALUES(?,?,?,?)",
+            (谱号, 像号, n_sym, n_rel),
+        )
+        con.commit()
+        return {"ok": True, "像号": 像号, "入口址": entry, "字节长": 字节长}
+    except Exception:
+        con.rollback()
+        raise
+    finally:
         con.close()
-        return {"ok": False, "错码": "半截脏"}
-    n_sym = con.execute("SELECT COUNT(*) c FROM 符号簿 WHERE 态='定'").fetchone()["c"]
-    n_rel = con.execute("SELECT COUNT(*) c FROM 重定位笺 WHERE 态='写'").fetchone()["c"]
-    if n_sym < 1 or n_rel < 1:
-        con.close()
-        return {"ok": False, "错码": "未齐链"}
-    entry = con.execute("SELECT 址值 FROM 符号簿 WHERE 态='定' ORDER BY 符号 LIMIT 1").fetchone()["址值"]
-    像号 = _next(con, "像")
-    字节长 = 256 + n_sym * 32 + n_rel * 8
-    con.execute(
-        "INSERT INTO 映像本(像号,入口址,字节长,态) VALUES(?,?,?,?)",
-        (像号, entry, 字节长, "落"),
-    )
-    轨号 = _next(con, "轨")
-    con.execute(
-        "INSERT INTO 段映轨(轨号,像号,段名,起址,结果文) VALUES(?,?,?,?,?)",
-        (轨号, 像号, ".text", entry, "成"),
-    )
-    谱号 = _next(con, "谱")
-    con.execute(
-        "INSERT INTO 装载谱(谱号,像号,符数,重定条数) VALUES(?,?,?,?)",
-        (谱号, 像号, n_sym, n_rel),
-    )
-    con.commit()
-    con.close()
-    return {"ok": True, "像号": 像号, "入口址": entry, "字节长": 字节长}
 
 
 def 钉段映轨() -> dict:
@@ -230,3 +254,49 @@ def 打半截链票() -> dict:
     con.commit()
     con.close()
     return {"ok": True, "半截脏": True}
+
+
+# ---------------------------------------------------------------- 04 缺符拒落像 袋接口
+
+def 缺符同屏览() -> dict:
+    con = connect()
+    try:
+        缺闸.ensure_schema(con)
+        对 = 缺闸.链核对账(con)
+        return {
+            "ok": True,
+            "对账位": 对["对账位"],
+            "行": 对["行"],
+            "问题": 对["问题"],
+            "同屏": 缺闸.同屏文本(对["行"]),
+            "对账文": 缺闸.对账文本(对),
+        }
+    finally:
+        con.close()
+
+
+def 读缺符证(像号: str | None = None) -> dict:
+    con = connect()
+    try:
+        return {"ok": True, "像号": 像号, "链": 缺闸.读缺符证(con, 像号)}
+    finally:
+        con.close()
+
+
+def 导出缺符链() -> dict:
+    con = connect()
+    try:
+        目录 = data_dir() / "缺符链"
+        路径 = 缺闸.导出缺符链(con, 目录)
+        链 = 缺闸.读缺符证(con)
+        return {"ok": True, "路径": str(路径), "证数": len(链), "链": 链}
+    finally:
+        con.close()
+
+
+def 补定入口符(符号: str | None = None, 址值: str | None = None) -> dict:
+    return 缺闸.补定入口(data_dir() / "linkload.db", 符号=符号, 址值=址值)
+
+
+def 清缺符残() -> dict:
+    return 缺闸.清残回空(data_dir() / "linkload.db", data_dir() / "缺符链")
